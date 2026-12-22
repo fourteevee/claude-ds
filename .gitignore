@@ -1,0 +1,19 @@
+build/
+install-package/
+review/
+*.nds
+!assets/forwarder-template.nds
+*.dsi
+*.elf
+__pycache__/
+# Never commit a real config (it holds an API key)
+config.ini
+# Third-party files fetched by tools/fetch_fixtures.sh
+tools/fixtures/*.zip
+tools/fixtures/*.nds
+# Old design mock-ups
+docs/font-options*
+docs/bitmap-font-options*
+docs/ui-preview*.png
+# Optional personal icon, see the Makefile
+icon.local.gif

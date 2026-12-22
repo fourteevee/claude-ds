@@ -1,0 +1,31 @@
+# Claude DS settings. Copy this file to config.ini (same folder) and fill in
+# your API key from https://platform.claude.com/settings/keys
+# Lines starting with # are ignored.
+
+api_key=sk-ant-PASTE-YOUR-KEY-HERE
+
+# Model to use. Haiku is fast and cheap; claude-sonnet-5-5 is smarter.
+model=claude-haiku-5-5
+
+# Upper limit for one reply in tokens (64-32768). The model's thinking counts
+# toward it as well as the text, so keep it generous: it is only a cap, you pay
+# for what is actually used. 8192 suits Opus 5.5 at default effort.
+max_tokens=8192
+
+# Extra instructions added to every chat (optional, one line).
+extra_prompt=
+
+# 1 = Claude may move/copy files and make folders after you press A to approve.
+allow_file_changes=1
+
+# 1 = save chats to sd:/_nds/claude/logs/
+save_logs=1
+
+# Effort: default, low, medium or high (how hard the model thinks).
+effort=default
+
+# 1 = Claude may search the web (Anthropic web search, about $0.01 per search).
+web_search=1
+
+# light or dark
+theme=light
