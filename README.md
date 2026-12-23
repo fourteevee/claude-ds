@@ -12,9 +12,7 @@ You can chat, draw or take a photo for Claude, and let it look after homebrew on
 > Anthropic; "Nintendo DSi" is a trademark of Nintendo. You need your own Anthropic API key, and usage is
 > billed to you.
 
-> **Status: pre-release.** 1.1.1 was used on a real DSi. Everything added since (homebrew tools, streaming,
-> camera, menus, saved chats) passes the PC tests but has not been confirmed on hardware yet. Back up your SD
-> card first.
+> **Status:** 1.3.1 has been confirmed working on a real DSi. Back up your SD card before installing.
 
 ## Features
 - Streaming replies, quick-reply buttons, saved chats, long-chat summaries and a small memory file
