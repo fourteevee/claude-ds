@@ -12,9 +12,7 @@ You can chat, draw or take a photo for Claude, and let it look after homebrew on
 > Anthropic; "Nintendo DSi" is a trademark of Nintendo. You need your own Anthropic API key, and usage is
 > billed to you.
 
-> **Status:** 1.4.0 is a pre-release. An earlier build of it ran on a real DSi: chat, sessions, typing, music and small programs
-> worked, but the camera, long approval questions and downloads could freeze it. The fixes for that, the photo picker and the
-> rescue tool have only been tested on a PC so far (the rescues also in an emulator). 1.3.1 is the last version confirmed on a real DSi. Back up your SD card before installing.
+> **Status:** 1.4.0 has been confirmed working on a real DSi. Back up your SD card before installing.
 
 ## Features
 - Streaming replies, quick-reply buttons, sessions you can save, long-chat summaries and a small memory file
