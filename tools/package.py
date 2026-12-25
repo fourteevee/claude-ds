@@ -15,6 +15,7 @@ open(os.path.join(c, '00000000.app'), 'wb').write(app)
 open(os.path.join(c, 'title.tmd'), 'wb').write(make_tmd(app))
 open(os.path.join(pkg, 'ClaudeDS.dsi'), 'wb').write(app)
 shutil.copy(os.path.join(root, 'sdcard', '_nds', 'claude', 'config.ini.example'), os.path.join(pkg, '_nds', 'claude'))
+shutil.copytree(os.path.join(root, 'sdcard', '_nds', 'claude', 'music'), os.path.join(pkg, '_nds', 'claude', 'music'), dirs_exist_ok=True)
 for f in ('README.md', 'LICENSE', 'THIRD-PARTY.md'):
     shutil.copy(os.path.join(root, f), pkg)
 shutil.copytree(os.path.join(root, 'LICENSES'), os.path.join(pkg, 'LICENSES'), dirs_exist_ok=True)

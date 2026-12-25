@@ -17,9 +17,11 @@
 #include "../source/unzip.h"
 #include "../source/photo.h"
 #include "../source/palette.h"
+#include "../source/platform.h"
+#include "../source/program.h"
 extern int g_mock_get_calls;
 
-extern int g_confirm_answer, g_confirm_calls;
+extern int g_confirm_answer, g_confirm_calls, g_cancel_after;
 extern char g_last_confirm[], g_transcript[];
 extern const char *g_mock_responses[];
 extern int g_mock_status[], g_mock_calls;
@@ -42,8 +44,76 @@ static char *run(const char *name, const char *json, int *err)
 static int collect_n; static char collect[20][64];
 static void emit(const char *l, void *c) { (void)c; snprintf(collect[collect_n++], 64, "%s", l); }
 
+static size_t s_ticked;
+static void count_tick(size_t n) { s_ticked += n; }
+
+// Raw DEFLATE: every kind of data comes back unchanged, within the promised size,
+// and nothing is written past the end of a buffer that is too small (ASan watches).
+static void test_deflate(void)
+{
+    void *work = malloc(DEFLATE_WORK);
+    unsigned rs = 1, bad = 0;
+    #define RND() ((rs = rs * 1103515245u + 12345u) >> 8)
+    for (int t = 0; t < 1500; t++) {
+        size_t n = t < 300 ? (size_t)t : t % 40 == 0 ? RND() % 100000 : t % 41 == 0 ? (RND() % 4 + 1) * 16384 + RND() % 3 - 1 : RND() % 3000;
+        size_t cap = n + 5 * (n ? (n + 16383) / 16384 : 1), g = 0, back = 0, small = RND() % (cap + 1);
+        uint8_t *in = malloc(n + 1), *z = malloc(cap), *u = malloc(n + 1), *y = malloc(small + 1);
+        unsigned kind = RND() % 5;
+        for (size_t i = 0; i < n; i++)
+            in[i] = (uint8_t)(kind == 0 ? 0 : kind == 1 ? RND() : kind == 2 ? 'a' + RND() % 3 : kind == 3 && i > 40 && RND() % 9 ? in[i - 1 - RND() % 40] : i % ((unsigned)t % 300 + 1));
+        if (deflate_raw(in, n, z, cap, &g, work, count_tick) || g > cap || inflate_raw(z, g, u, n, &back, count_tick) || back != n || memcmp(in, u, n)) bad++;
+        y = realloc(y, small);
+        if (small && deflate_raw(in, n, y, small, &g, work, NULL) == 0 && (g > small || inflate_raw(y, g, u, n, &back, NULL) || back != n || memcmp(in, u, n))) bad++;
+        free(in); free(z); free(u); free(y);
+    }
+    CHECK(!bad && s_ticked > 1000000, "deflate round trips: %u wrong", bad);
+    free(work);
+}
+
+static int run_c(const char *src, unsigned secs, prog_io *io, char *err, size_t errn)
+{
+    memset(io, 0, sizeof *io);
+    io->max_seconds = secs;
+    return prog_exec(src, io, err, errn);
+}
+
+// Stop and the time limit must also work while a program sits in built-in functions.
+static void test_program_limits(void)
+{
+    static const char *const heavy[] = {
+        "sha256(b, 400000, h)", "sha1(b, 400000, h)", "md5(b, 400000, h)", "crc32(0, b, 400000)", "aes_cbc(1, h, 256, h, b, b, 400000)",
+        "aes_cbc(0, h, 128, h, b, b, 400000)", "memset(b, 1, 400000)", "memcpy(b, b + 400000, 400000)", "deflate(b, 400000, b + 400000, 400000)",
+        "inflate(z, n, b, 800000)", "strlen(s)", "printf(\"%s\", s)", "memcmp(b, b, 400000)" };
+    char src[600], err[200];
+    prog_io io;
+    for (size_t i = 0; i < sizeof heavy / sizeof heavy[0]; i++) {
+        // 2000 loop steps never use up the loop's own fuel (0x40000 steps): only the built-in can notice Stop.
+        snprintf(src, sizeof src, "char b[800000], h[64], z[2000], s[90000]; int main(void) { int n = deflate(b, 800000, z, 0); memset(s, 'x', 89999);"
+                 " n = deflate(b, 200000, z, 2000); for (int i = 0; i < 2000; i++) %s; return n < 0; }", heavy[i]);
+        g_cancel_after = 60;
+        int r = run_c(src, 100, &io, err, sizeof err);
+        CHECK(r != 0 && strstr(err, "stopped by the user"), "Stop works in %s: %d %s", heavy[i], r, err);
+        free(io.text);
+        g_cancel_after = -1;
+    }
+    unsigned long t0 = plat_millis();
+    int r = run_c("char b[900000], h[32]; int main(void) { for (int i = 0; i < 20000; i++) sha256(b, 900000, h); return 0; }", 1, &io, err, sizeof err);
+    CHECK(r != 0 && strstr(err, "more than 1 seconds") && plat_millis() - t0 < 4000, "time limit in sha256: %s", err);
+    free(io.text);
+    // More data than fits: an answer instead of a crash.
+    r = run_c("char b[300000], d[300000]; int main(void) { for (int i = 0; i < 300000; i++) b[i] = random() >> 7; int n = deflate(b, 300000, d, 300000);"
+              " int m = deflate(b, 1000, d, 1005); return n == -1 && m == 1005 && inflate(d, m, b + 5000, 1000) == 1000 && !memcmp(b, b + 5000, 1000); }", 60, &io, err, sizeof err);
+    CHECK(r == 0 && io.exit_code == 1, "deflate of random data: %d %d %s", r, (int)io.exit_code, err);
+    free(io.text);
+    r = run_c("char b[1000]; int main(void) { return deflate(b, 600, b + 500, 500); }", 60, &io, err, sizeof err);
+    CHECK(r != 0 && strstr(err, "overlap"), "deflate refuses overlapping buffers: %s", err);
+    free(io.text);
+}
+
 int main(void)
 {
+    test_deflate();
+    test_program_limits();
     // ---- text
     char *a = text_to_ascii("**Hi** \xe2\x80\x9cPok\xc3\xa9mon\xe2\x80\x9d \xe2\x80\x94 ok\xe2\x80\xa6 \xf0\x9f\x98\x80\n## Title");
     CHECK(!strcmp(a, "Hi \"Pokemon\" - ok... \nTitle"), "ascii got [%s]", a);
@@ -133,7 +203,7 @@ int main(void)
     CHECK(!strcmp(cJSON_GetObjectItem(tr, "type")->valuestring, "tool_result") &&
           !strcmp(cJSON_GetObjectItem(tr, "tool_use_id")->valuestring, "toolu_1") &&
           strstr(cJSON_GetObjectItem(tr, "content")->valuestring, "readme.txt"), "tool_result content");
-    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(req2, "tools")) == 19, "18 tools + web search (%d)", cJSON_GetArraySize(cJSON_GetObjectItem(req2, "tools")));
+    CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(req2, "tools")) == 28, "26 tools + web search + page fetch (%d)", cJSON_GetArraySize(cJSON_GetObjectItem(req2, "tools")));
     CHECK(cJSON_IsTrue(cJSON_GetObjectItem(req2, "stream")), "streaming request");
     CHECK(cJSON_GetObjectItem(req2, "max_tokens")->valueint == 500, "max_tokens");
     // prompt caching: system is one block with a breakpoint, plus top-level automatic caching
@@ -279,6 +349,8 @@ int main(void)
     // ---- saved chats: save, list, reload
     {
         claude_chat_info ci[10];
+        CHECK(claude_list_chats(ci, 10) == 0 && !claude_chat_saved() && claude_has_messages(), "nothing saved without asking");
+        CHECK(claude_save_chat() && claude_chat_saved(), "saved by hand");
         int nc = claude_list_chats(ci, 10);
         CHECK(nc == 1 && strstr(ci[0].title, "what's in my PMD folder") && strlen(ci[0].when) == 11, "chat listed: %d %s", nc, nc ? ci[0].title : "");
         char file[64];
@@ -294,12 +366,18 @@ int main(void)
         CHECK(cJSON_GetArraySize(cJSON_GetObjectItem(rq, "messages")) > 10, "reloaded history sent (%d)", cJSON_GetArraySize(cJSON_GetObjectItem(rq, "messages")));
         cJSON_Delete(rq);
         CHECK(claude_list_chats(ci, 10) == 1, "same chat file updated");
+        claude_reset();
+        CHECK(!claude_chat_saved() && !claude_has_messages(), "reset is unsaved");
+        g_transcript[0] = 0;
+        CHECK(claude_load_chat(file) && claude_chat_saved() && strstr(g_transcript, "[C] still here"), "a loaded session keeps saving");
+        CHECK(!claude_delete_chat("../config.ini") && !claude_delete_chat("chat-x.json/../../config.ini") && !claude_delete_chat("chat-20000101-000000.json"), "bad deletes refused");
+        CHECK(claude_delete_chat(file) && claude_list_chats(ci, 10) == 0 && !claude_chat_saved() && claude_has_messages(), "deleted; the open one is unsaved again");
     }
 
     // ---- memory file
     {
         int e2;
-        char *r2 = run("remember", "{\"fact\":\"Amelia's favourite game is PMD Explorers of Sky\"}", &e2);
+        char *r2 = run("remember", "{\"fact\":\"Robin's favourite game is PMD Explorers of Sky\"}", &e2);
         CHECK(!e2, "remember: %s", r2); free(r2);
         claude_reset();
         g_mock_responses[11] = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"hi\"}]}";
@@ -658,6 +736,55 @@ int main(void)
             g_quick_n = 0;
             bool ok5 = claude_send("long one", NULL, 0);
             CHECK(ok5 && g_quick_n == 2 && !strcmp(g_quick[0], "Yes") && !strcmp(g_quick[1], "No"), "options after a long reply (%d)", g_quick_n);
+        }
+        // Thinking blocks are only valid behind the prompt and tools they were made with
+        {
+            g_mock_responses[6] = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"OLD1\"},{\"type\":\"text\",\"text\":\"six\"}]}";
+            g_mock_responses[7] = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"redacted_thinking\",\"data\":\"OLD2\"},{\"type\":\"text\",\"text\":\"seven\"}]}";
+            for (int i = 8; i < 11; i++) g_mock_responses[i] = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"fine\"}]}";
+            claude_reset();
+            claude_send("one", NULL, 0);
+            claude_reconfigure();                   // nothing changed: the blocks stay (and the cache stays valid)
+            claude_send("two", NULL, 0);
+            CHECK(strstr(g_mock_requests[7], "OLD1") != NULL, "thinking kept while nothing changed");
+            CHECK(claude_save_chat(), "session with thinking saved");
+            claude_chat_info ci[10];
+            int nc = claude_list_chats(ci, 10);
+            CHECK(nc == 1 && claude_load_chat(ci[0].file), "session with thinking loaded (%d)", nc);
+            claude_send("three", NULL, 0);
+            CHECK(!strstr(g_mock_requests[8], "thinking\"") && strstr(g_mock_requests[8], "\"six\"") && strstr(g_mock_requests[8], "\"seven\""),
+                  "a loaded session is sent without thinking");
+            claude_delete_chat(ci[0].file);
+            g_mock_responses[9] = g_mock_responses[6];
+            claude_send("four", NULL, 0);
+            g_cfg.web_search = false;
+            claude_reconfigure();
+            claude_send("five", NULL, 0);
+            CHECK(!strstr(g_mock_requests[10], "thinking\"") && strstr(g_mock_requests[10], "four"), "web search switched off: sent without thinking");
+            g_cfg.web_search = true;
+            claude_reconfigure();
+        }
+        // A web call without a result: kept while the turn goes on, removed when a new message ends it
+        {
+            const char *both = "{\"stop_reason\":\"tool_use\",\"content\":[{\"type\":\"thinking\",\"thinking\":\"\",\"signature\":\"TH\"},"
+                "{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_x\",\"name\":\"web_fetch\",\"input\":{\"url\":\"https://example.org/\"}},"
+                "{\"type\":\"tool_use\",\"id\":\"toolu_x\",\"name\":\"get_system_status\",\"input\":{}}]}";
+            g_mock_responses[11] = g_mock_responses[14] = both;
+            g_mock_responses[12] = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"web_fetch_tool_result\",\"tool_use_id\":\"srvtoolu_x\",\"content\":{\"type\":\"web_fetch_tool_result_error\",\"error_code\":\"unavailable\"}},{\"type\":\"text\",\"text\":\"no page\"}]}";
+            g_mock_responses[13] = g_mock_responses[15] = "{\"stop_reason\":\"end_turn\",\"content\":[{\"type\":\"text\",\"text\":\"fine\"}]}";
+            claude_reset();
+            claude_send("read example.org", NULL, 0);
+            CHECK(strstr(g_mock_requests[12], "srvtoolu_x") && strstr(g_mock_requests[12], "\"TH\""), "the open web call goes back with our results");
+            claude_send("thanks", NULL, 0);
+            CHECK(strstr(g_mock_requests[13], "\"server_tool_use\"") && strstr(g_mock_requests[13], "\"TH\""), "a web call with its result stays");
+            claude_reset();
+            g_cancel_after = 1;                     // Stop while our own tool runs
+            bool ok6 = claude_send("read example.org", NULL, 0);
+            g_cancel_after = -1;
+            CHECK(!ok6 && g_mock_calls == 15, "stopped after the tool (%d calls)", g_mock_calls);
+            claude_send("something else", NULL, 0);
+            CHECK(!strstr(g_mock_requests[15], "srvtoolu_x") && !strstr(g_mock_requests[15], "\"TH\"") && strstr(g_mock_requests[15], "\"tool_use_id\":\"toolu_x\"") &&
+                  strstr(g_mock_requests[15], "something else"), "the web call without a result is gone, our tool stays");
         }
     }
 

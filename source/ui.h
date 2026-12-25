@@ -27,13 +27,22 @@ typedef struct {
 
 typedef enum {
     UI_ACT_NONE, UI_ACT_SEND, UI_ACT_CANCEL, UI_ACT_NEWCHAT, UI_ACT_RETRY, UI_ACT_EXIT,
-    UI_ACT_CAMERA,          // Photo tab: main enters camera mode
+    UI_ACT_CAMERA,          // take a photo: main enters camera mode
+    UI_ACT_OPEN_PHOTOS,     // choose a photo from the SD card: main calls ui_show_photos()
+    UI_ACT_PICK_PHOTO,      // one was chosen: ui_selected_photo()
     UI_ACT_RETRY_SEND,      // "Try again" quick reply: resend the last message
     UI_ACT_OPEN_CHATS,      // menu: main calls ui_show_chats()
     UI_ACT_LOAD_CHAT,       // a saved chat was picked: ui_selected_chat()
     UI_ACT_OPEN_SETTINGS,   // menu: main calls ui_show_settings()
     UI_ACT_SAVE_SETTINGS,   // settings confirmed: ui_setting_value()
     UI_ACT_OPEN_USAGE,      // menu: main calls ui_show_info()
+    UI_ACT_MIC,             // Mic tab: start voice input
+    UI_ACT_MIC_DONE,        // stop recording and use it
+    UI_ACT_MIC_CANCEL,
+    UI_ACT_SAVE_CHAT,       // Save: keep this session (and keep saving it)
+    UI_ACT_SAVE_LEAVE,      // save it, then do ui_leave_action()
+    UI_ACT_DELETE_CHAT,     // delete the saved session ui_selected_chat()
+    UI_ACT_TITLE,           // back to the title screen
 } ui_action_t;
 
 typedef enum { UIM_CONNECTING, UIM_SETUP, UIM_WIFI_FAIL, UIM_READY } ui_mode_t;
@@ -50,6 +59,14 @@ void ui_init(const char *model_name);
 void ui_set_mode(ui_mode_t m, const char *text);   // text: setup error / Wi-Fi status
 void ui_set_busy(bool busy);
 void ui_set_online(bool online);
+
+// Title screen: shown at start (over every mode except UIM_SETUP) until ui_leave_title().
+void ui_show_title(void);
+void ui_leave_title(void);
+bool ui_title_shown(void);
+// Tells the UI about the session: leaving one with unsaved messages asks first.
+void ui_set_session(bool has_messages, bool saved);
+ui_action_t ui_leave_action(void);
 
 // Thread-safe (called from the worker): add a transcript entry.
 // role: 'u' user, 'c' Claude, 't' tool, 'e' error, 'i' info.
@@ -72,11 +89,20 @@ void ui_set_quick_replies(char opts[][24], int n, bool retry);
 void ui_confirm_begin(const char *question);
 int  ui_confirm_result(void);   // -1 pending, 0 denied, 1 allowed
 
+// The same as a full-screen red warning: locked for 2 seconds, B cancels, X allows.
+void ui_confirm_risky_begin(const char *question);
+
+// Voice input dialog. level 0..20.
+enum { UI_MIC_OFF, UI_MIC_WAIT, UI_MIC_LISTEN, UI_MIC_BUSY };
+void ui_mic_show(int state, int level, int secs, int max_secs);
+// Inserts text at the cursor (spaces added around it as needed).
+void ui_insert_text(const char *utf8);
+
 // Menus filled in by main_ds.c
 void ui_show_chats(const char *const *labels, int n);   // n = 0 shows "no saved chats"
 int  ui_selected_chat(void);
 typedef struct { const char *label; const char *const *choices; int n_choices; int value; } ui_setting_row;
-void ui_show_settings(const ui_setting_row *rows, int n);   // up to 6 rows
+void ui_show_settings(const ui_setting_row *rows, int n);   // up to 8 rows
 int  ui_setting_value(int row);
 void ui_show_info(const char *title, const char *text);
 
@@ -84,6 +110,15 @@ void ui_show_info(const char *title, const char *text);
 void ui_set_banner(const char *text);   // NULL hides it
 void ui_set_photo(const uint8_t *thumb); // PHOTO_TW x PHOTO_TH palette indices; NULL clears
 bool ui_has_photo(void);
+
+// Photo picker: shows n photos in pages. After that main calls ui_photo_wanted() once per
+// frame and answers with ui_photo_cell() until nothing is missing (-1).
+#define GRID_TW 72
+#define GRID_TH 54
+void ui_show_photos(int n);
+int  ui_photo_wanted(void);
+void ui_photo_cell(int photo, const char *name, const uint8_t *px);  // GRID_TW x GRID_TH palette indices; NULL: unreadable
+int  ui_selected_photo(void);
 const uint8_t *ui_photo_thumb(void);
 void ui_force_redraw(void);
 

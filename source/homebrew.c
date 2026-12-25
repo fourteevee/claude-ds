@@ -31,6 +31,7 @@
 #include "homebrew.h"
 #include "net.h"
 #include "platform.h"
+#include "textutil.h"
 #include "unzip.h"
 
 #define CATALOG_URL     "https://db.universal-team.net/data/full.json"
@@ -40,8 +41,8 @@
 #define CATALOG_MAX_AGE (3 * 24 * 3600)
 #define DL_DIR          "roms/nds/Homebrew"
 #define DL_MAX          (32u * 1024 * 1024)   // .nds/.dsi straight to the card
-#define ZIP_MAX         (6u * 1024 * 1024)    // zips are unpacked in RAM
-#define ZIP_MEMBER_MAX  (8u * 1024 * 1024)
+#define ZIP_MAX         (32u * 1024 * 1024)
+#define ZIP_MEMBER_MAX  (64u * 1024 * 1024)
 #define MENU_LIMIT      39
 #define BANNER_SIZE     0x23C0
 #define PATH_FIELD_LEN  252
@@ -514,9 +515,10 @@ static char *t_download(const cJSON *in, int *is_error)
     if (!dl) { cJSON_Delete(index); return errf(is_error, "'%s' has no file named '%s'. Use one listed by search_homebrew.", slug, file); }
 
     char title[96], author[64], url[1024], host[128], pathbuf[1024], version[48], app_slug[64];
-    snprintf(title, sizeof(title), "%s", jstr(app, "title") ? jstr(app, "title") : slug);
-    snprintf(author, sizeof(author), "%s", jstr(app, "author") ? jstr(app, "author") : "unknown");
-    snprintf(version, sizeof(version), "%s", jstr(app, "version") ? jstr(app, "version") : "");
+    // The catalog's texts are shown in the approval dialog: one line each.
+    text_one_line(jstr(app, "title") ? jstr(app, "title") : slug, title, sizeof(title));
+    text_one_line(jstr(app, "author") ? jstr(app, "author") : "unknown", author, sizeof(author));
+    text_one_line(jstr(app, "version") ? jstr(app, "version") : "", version, sizeof(version));
     snprintf(app_slug, sizeof(app_slug), "%s", jstr(app, "slug") ? jstr(app, "slug") : slug);
     snprintf(url, sizeof(url), "%s", jstr(dl, "url"));
     const cJSON *szj = cJSON_GetObjectItemCaseSensitive(dl, "size");
@@ -541,9 +543,10 @@ static char *t_download(const cJSON *in, int *is_error)
 
     char szs[24] = "size unknown";
     if (listed >= 0) fmt_size(listed, szs, sizeof(szs));
-    char q[700];
+    char q[PLAT_CONFIRM_MAX], shown[256];
+    text_one_line(file, shown, sizeof(shown));
     snprintf(q, sizeof(q), "%s (Universal-DB)\n%s %s\nby %s\n%s (%s)\nfrom %s\n%s /" DL_DIR "/%s%s",
-             replace ? "UPDATE" : "DOWNLOAD", title, version, author, file, szs, host,
+             replace ? "UPDATE" : "DOWNLOAD", title, version, author, shown, szs, host,
              replace ? "replaces" : "save to", is_zip ? "(the .nds in the zip)" : fname,
              replace ? "\n(old copy goes to the recycle folder)" : "");
     if (!plat_confirm(q)) return errf(is_error, "The user declined the download on the DSi.");
@@ -892,7 +895,7 @@ static void banner_title(const uint8_t *banner, char *out, size_t n)
     for (int i = 0; i < 0x80 && o + 1 < n; i++) {
         unsigned c = banner ? (unsigned)(banner[0x340 + i * 2] | banner[0x341 + i * 2] << 8) : 0;  // English title
         if (!c) break;
-        out[o++] = c == '\n' ? ' ' : (c < 128 ? (char)c : '?');
+        out[o++] = c < 32 ? ' ' : c < 127 ? (char)c : '?';
     }
     out[o] = '\0';
 }

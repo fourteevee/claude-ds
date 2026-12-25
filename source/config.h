@@ -13,6 +13,12 @@ typedef struct {
     char effort[12];          // "" = model default, or low / medium / high
     bool web_search;          // Anthropic web search server tool
     bool dark_theme;
+    char music[32];           // track name, or off
+    int  music_volume;        // 1 low, 2 medium, 3 high
+    char stt_url[256];        // speech to text service (see voice.h), empty = none
+    char stt_key[256];
+    char stt_model[64];
+    char stt_language[12];    // "" = detected by the service
 } app_config;
 
 extern app_config g_cfg;
@@ -25,7 +31,7 @@ extern app_config g_cfg;
 bool config_load(char *err, int errn);
 
 // Rewrites the settings keys (model, max_tokens, effort, web_search, theme,
-// save_logs) in config.ini, keeping every other line (the API key, comments,
+// save_logs, music, music_volume) in config.ini, keeping every other line (the API key, comments,
 // extra_prompt) as it is. Writes a temp file first. Returns true on success.
 bool config_save_settings(char *err, int errn);
 

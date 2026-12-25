@@ -17,6 +17,9 @@ static char s_root[512] = "./";
 const char *plat_sd_root(void) { return s_root; }
 int plat_battery_percent(bool *charging) { *charging = false; return -1; }
 void plat_wifi_info(char *buf, size_t n) { snprintf(buf, n, "PC test client (not on the DSi)"); }
+void plat_step(const char *what) { (void)what; }
+bool plat_wait_online(unsigned long ms) { (void)ms; return true; }
+void plat_wifi_restart(void) { }
 void plat_status(const char *msg) { fprintf(stderr, "\r\033[2m%-40s\033[0m\r", msg); }
 bool plat_cancelled(void) { return false; }
 void plat_lock(void) {}
@@ -35,6 +38,7 @@ bool plat_confirm(const char *q)
     char b[16];
     return fgets(b, sizeof b, stdin) && (b[0] == 'y' || b[0] == 'Y');
 }
+bool plat_confirm_risky(const char *q) { printf("\n\033[41m UNCHECKED SOURCE \033[0m"); return plat_confirm(q); }
 void plat_stream_begin(void) { printf("\033[1;33mClaude:\033[0m "); fflush(stdout); }
 void plat_stream_text(const char *d) { fputs(d, stdout); fflush(stdout); }
 void plat_stream_end(const char *full) { (void)full; printf("\n"); }

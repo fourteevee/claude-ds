@@ -19,5 +19,14 @@ int main(void)
     printf("example.com refused: %s\n", r ? err : "NOT REFUSED"); fails += r == 0;
     r = https_get_file(t[0].url, "dl_small", 1000, hb_host_allowed, "dl", &n, err, sizeof err);
     printf("size limit: %s\n", r ? err : "NOT ENFORCED"); fails += r == 0;
+    // Any site, with the wider set of root certificates
+    static const char *any[] = { "https://example.com/", "https://www.wikipedia.org/", "https://sourceforge.net/robots.txt", "https://archive.org/robots.txt",
+                                 "https://www.nayuki.io/", "https://www.microsoft.com/robots.txt", "https://api.github.com/repos/devkitPro/libnds" };
+    for (size_t i = 0; i < sizeof(any) / sizeof(any[0]); i++) {
+        r = https_get_any(any[i], "dl_any", 4 << 20, NULL, "dl", &n, err, sizeof err);
+        printf("%s: %s (%zu bytes)\n", any[i], r ? err : "ok", n); fails += r && !strstr(err, "HTTP ");
+    }
+    r = https_get_any("https://self-signed.badssl.com/", "dl_any", 1 << 20, NULL, "dl", &n, err, sizeof err);
+    printf("self-signed refused: %s\n", r ? err : "NOT REFUSED"); fails += r == 0;
     return fails;
 }

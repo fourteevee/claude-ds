@@ -16,8 +16,13 @@
 | stb_image_write (Sean Barrett), one local change marked in the file | `source/stb_image_write.h` | MIT / public domain (`LICENSES/stb_image_write.txt`) |
 | Camera colour conversion, from the BlocksDS camera example | `source/photo.c` | CC0 (`LICENSES/cc0-1.0.txt`) |
 | Monogram font (datagoblin) | `assets/fonts/monogram.ttf`, `source/font.h` | CC0 (`LICENSES/cc0-1.0.txt`) |
+| Word list for swipe typing, filtered with the en_US dictionary made from SCOWL (Kevin Atkinson and others) | `source/swipe_words.h` | SCOWL licence, BSD-like (`LICENSES/scowl.txt`) |
 | Universal-DB catalog snapshot (Universal-Team), test data only | `tools/fixtures/udb-full.json` | GPL-3.0 (`LICENSE`) |
-| Root CA certificates | `certs/`, `source/cacerts.h` | public certificates of their issuers |
+| Root CA certificates | `certs/`, `source/cacerts.h`, `source/cacerts_web.h` | public certificates of their issuers |
+
+`source/rescue.c` contains no code from others. The idea of answering an SOS mail with a generated A-OK mail comes from the
+"Pokemon Explorers AOK Mail Generator" archived at https://syphist.com/pmd/explorers/aok.php. The save layout was worked out
+with the symbols of the pmdsky-debug project (https://github.com/UsernameFodder/pmdsky-debug), which are not included.
 
 Source for the forwarder template: https://github.com/RocketRobz/NTR_Forwarder and
 https://github.com/lifehackerhansol/NDSForwarder-DSi. BlocksDS sources: https://github.com/blocksds

@@ -10,7 +10,7 @@
 const char *g_host_sd_root = "./sdroot/";
 int g_confirm_answer = 1;          // what plat_confirm returns
 int g_confirm_calls = 0;
-char g_last_confirm[700];
+char g_last_confirm[PLAT_CONFIRM_MAX];
 char g_transcript[65536];
 
 const char *plat_sd_root(void) { return g_host_sd_root; }
@@ -20,12 +20,27 @@ bool plat_confirm(const char *q)
 {
     g_confirm_calls++;
     snprintf(g_last_confirm, sizeof(g_last_confirm), "%s", q);
-    return g_confirm_answer;
+    return getenv("DECLINE") ? false : g_confirm_answer;
 }
+int g_risky_answer = 1, g_risky_calls;
+bool plat_confirm_risky(const char *q)
+{
+    g_risky_calls++;
+    snprintf(g_last_confirm, sizeof(g_last_confirm), "RISKY %.*s", PLAT_CONFIRM_MAX - 7, q);
+    return getenv("DECLINE_RISKY") ? false : g_risky_answer;
+}
+void plat_step(const char *what) { (void)what; }
+bool plat_wait_online(unsigned long ms) { (void)ms; return true; }
+void plat_wifi_restart(void) { }
 void plat_status(const char *msg) { (void)msg; }
 void plat_lock(void) {}
 void plat_unlock(void) {}
-bool plat_cancelled(void) { return false; }
+int g_cancel_after = -1;            // plat_cancelled() turns true after this many calls (-1 = never)
+bool plat_cancelled(void)
+{
+    if (g_cancel_after > 0) g_cancel_after--;
+    return g_cancel_after == 0;
+}
 void plat_yield(void) { usleep(200); }
 unsigned long plat_millis(void)
 {

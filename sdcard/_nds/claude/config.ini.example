@@ -29,3 +29,21 @@ web_search=1
 
 # light or dark
 theme=light
+
+# Background music: Lobby, Paper, Waltz, Night, Marble or off (also in Settings).
+music=Lobby
+# low, medium or high
+music_volume=low
+
+# Voice input (the Mic tab). Claude's API takes no audio, so a speech service of your
+# choice turns the recording into text; your recordings are sent to it. Any service with
+# an OpenAI-style "audio/transcriptions" address works. Leave stt_url empty for no voice input.
+#   Groq:   stt_url=https://api.groq.com/openai/v1/audio/transcriptions
+#           stt_model=whisper-large-v3-turbo      key: https://console.groq.com/keys
+#   Your own PC with whisper.cpp's server (no key; http only works inside your own network):
+#           stt_url=http://192.168.1.20:8080/inference
+stt_url=
+stt_key=
+stt_model=whisper-large-v3-turbo
+# Two-letter language code such as en (optional; it helps with short recordings).
+stt_language=

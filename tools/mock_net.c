@@ -12,6 +12,7 @@ char *g_mock_requests[32];
 char g_mock_headers[1024];
 
 int net_init(char *err, size_t errn) { (void)err; (void)errn; return 0; }
+int net_random(void *b, size_t n) { for (size_t i = 0; i < n; i++) ((unsigned char *)b)[i] = (unsigned char)rand(); return 0; }
 
 int https_post(const char *host, const char *path, const char *extra_headers,
                const char *body, size_t body_len, http_resp *out, char *err, size_t errn)
@@ -47,6 +48,10 @@ int https_get_file(const char *url, const char *dest_path, size_t max_bytes,
     if (url_split(url, host, sizeof host, path, sizeof path)) { snprintf(err, errn, "bad url"); return -1; }
     if (host_allowed && !host_allowed(host)) { snprintf(err, errn, "host refused"); return -1; }
     const char *fx = fixture_for(url);
+    if (!strncmp(host, "redirect.", 9)) {       // pretends to be sent to another site
+        if (host_allowed && !host_allowed("cdn.elsewhere.net")) { snprintf(err, errn, "host refused"); return -1; }
+        fx = FIXTURES "/PixelDoodle.nds";
+    }
     if (!fx) { snprintf(err, errn, "HTTP 404 (no fixture for %s)", url); return -1; }
     FILE *in = fopen(fx, "rb"), *out = fopen(dest_path, "wb");
     if (!in || !out) { if (in) fclose(in); if (out) fclose(out); snprintf(err, errn, "fixture io"); return -1; }
@@ -57,6 +62,10 @@ int https_get_file(const char *url, const char *dest_path, size_t max_bytes,
     if (out_len) *out_len = tot;
     return 0;
 }
+
+int https_get_any(const char *url, const char *dest_path, size_t max_bytes, int (*ok)(const char *), const char *what,
+                  size_t *out_len, char *err, size_t errn)
+{ return https_get_file(url, dest_path, max_bytes, ok, what, out_len, err, errn); }
 
 // Streaming: turns the scripted Messages API response (a full message JSON)
 // into server-sent events, delivered in small pieces like a real connection.

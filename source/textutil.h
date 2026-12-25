@@ -8,6 +8,10 @@
 // Returns a malloc'd string.
 char *text_to_ascii(const char *utf8);
 
+// Copies s as one line of printable ASCII: line breaks and control characters become
+// single spaces, other characters are converted as above. "..." at the end marks a cut.
+void text_one_line(const char *s, char *out, size_t n);
+
 // Word-wraps text into lines of at most `width` chars. Calls emit(line, ctx)
 // for each line (line is NUL-terminated, without newline).
 void text_wrap(const char *text, int width, void (*emit)(const char *line, void *ctx), void *ctx);

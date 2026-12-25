@@ -18,6 +18,9 @@ DEFINES       := -DCJSON_NESTING_LIMIT=64
 LIBS          := -ldswifi9 -lnds9 -lmbedtls -lmbedx509 -lmbedcrypto
 LIBDIRS       := $(BLOCKSDS)/libs/dswifi $(BLOCKSDS)/libs/libnds $(BLOCKSDSEXT)/mbedtls
 
+# See source/wifi_fix.c
+LDFLAGS       := -Wl,--wrap=wifi_lwip_update
+
 # Game code KCLE, DSiWare title ID high 00030004 (installable on the DSi Menu)
 NDSTOOL_ARGS  := -g KCLE 01 "CLAUDEDS" -u 00030004
 

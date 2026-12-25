@@ -15,8 +15,12 @@
 #include <time.h>
 
 #include "config.h"
+#include "download.h"
 #include "homebrew.h"
 #include "platform.h"
+#include "program.h"
+#include "rescue.h"
+#include "rompatch.h"
 #include "textutil.h"
 #include "tools.h"
 
@@ -479,6 +483,7 @@ static char *t_change(const char *tool, const cJSON *in, int *is_error)
     else snprintf(q, sizeof(q), "CREATE FOLDER\n/%s", a);
     if (!plat_confirm(q)) return errf(is_error, "The user declined this change on the DSi.");
 
+    plat_step("files: change");
     int r;
     if (!strcmp(tool, "move_file")) r = rename(fa, fb);
     else if (!strcmp(tool, "copy_file")) { plat_status("Copying..."); r = copy_file(fa, fb); }
@@ -712,11 +717,97 @@ cJSON *tools_definitions(void)
         "Add a DSi Menu (hiyaCFW) icon for a .nds on the SD card, as a forwarder that launches it in place. "
         "The user approves on screen. Only adds a new title; refuses if the menu has 39 icons or the ROM already has one.",
         "{" P_PATH("The .nds file, e.g. /roms/nds/Homebrew/game.nds") "}", "path"));
+    cJSON_AddItemToArray(a, tool_def("download_file",
+        "Download one file from any https:// address to the SD card, for things that are not in "
+        "Universal-DB. The user sees a red warning with the site and must approve; a redirect to another "
+        "site asks again. Never overwrites and never starts anything. The address must point at the file "
+        "itself, not at a web page about it. Reports size, type and SHA-256.",
+        "{\"url\":{\"type\":\"string\"},\"folder\":{\"type\":\"string\",\"description\":\"default "
+        "/downloads\"},\"filename\":{\"type\":\"string\",\"description\":\"default: the name in the "
+        "address\"},\"sha256\":{\"type\":\"string\",\"description\":\"optional: expected hash published by the site; a "
+        "mismatch deletes the file\"},\"reason\":{\"type\":\"string\",\"description\":\"what it is, under 80 "
+        "characters; shown in the warning\"}}",
+        "url"));
+    cJSON_AddItemToArray(a, tool_def("extract_zip",
+        "Unpack a .zip on the SD card (user approves). Keeps existing files and the zip.",
+        "{\"path\":{\"type\":\"string\"},\"to\":{\"type\":\"string\",\"description\":\"folder; default: a new one named "
+        "after the zip, next to it\"},\"only\":{\"type\":\"string\",\"description\":\"optional wildcard on the path "
+        "inside the zip, e.g. *.nds\"}}",
+        "path"));
+    cJSON_AddItemToArray(a, tool_def("run_program",
+        "Compile a small C program on the DSi and run it, for work that needs exact computing or raw bytes: "
+        "checksums, hashes, encryption, compression, converting or inspecting binary files, long arithmetic. "
+        "It runs in a sandbox and only reaches the files listed here. Language: C subset with int/short/char "
+        "(signed and unsigned), pointers, arrays, structs, enums, typedef, #define constants, initialisers "
+        "and functions; main may take (int argc, char **argv). Not available: float, 64-bit integers, goto, "
+        "unions, function pointers, bit-fields, #if, standard headers. Built in: printf puts putchar malloc "
+        "free memcpy memmove memset memcmp strlen strcmp strcpy exit; umulh(a,b) high word; in_size(i), "
+        "in_read(i,pos,buf,n) returns the bytes read; out_write(i,buf,n) appends (i counts from 0 in the "
+        "file lists); crc32(crc,p,n); sha256/sha1/md5(p,n,out); aes_cbc(encrypt,key,key_bits,iv,in,out,n); "
+        "deflate/inflate(src,n,dst,cap) raw DEFLATE, returns size or -1; millis() random() progress(str). "
+        "Output text is returned (4000 characters at most). Stops after 2 minutes.",
+        "{\"source\":{\"type\":\"string\",\"description\":\"the C code; leave out to rerun a saved program by "
+        "name\"},\"name\":{\"type\":\"string\",\"description\":\"save the source under this name, or run the one saved "
+        "before\"},\"input_files\":{\"type\":\"array\",\"items\":{\"type\":\"string\"}},\"output_files\":{\"type\":\"array\",\"it"
+        "ems\":{\"type\":\"string\"},\"description\":\"new files to create (user "
+        "approves)\"},\"args\":{\"type\":\"array\",\"items\":{\"type\":\"string\"},\"description\":\"become "
+        "argv[1]...\"},\"memory_mb\":{\"type\":\"integer\",\"description\":\"1, 2 or 4 (default 1)\"}}",
+        NULL));
+    cJSON_AddItemToArray(a, tool_def("rom_info",
+        "Describe a DS game file: header, ARM9/ARM7 load addresses and sizes, whether they are compressed, "
+        "and its overlays.",
+        "{\"path\":{\"type\":\"string\"},\"overlay_offset\":{\"type\":\"integer\"}}",
+        "path"));
+    cJSON_AddItemToArray(a, tool_def("read_rom_code",
+        "Disassemble or hex-dump part of a DS game by memory address (compressed parts are unpacked for you).",
+        "{\"path\":{\"type\":\"string\"},\"address\":{\"type\":\"string\",\"description\":\"hex, e.g. "
+        "0x02000800\"},\"region\":{\"type\":\"string\",\"description\":\"arm9, arm7 or 'overlay N'; default: found "
+        "from the "
+        "address\"},\"as\":{\"type\":\"string\",\"enum\":[\"arm\",\"thumb\",\"hex\"]},\"count\":{\"type\":\"integer\",\"description"
+        "\":\"instructions, or bytes for hex\"}}",
+        "path,address"));
+    cJSON_AddItemToArray(a, tool_def("search_rom",
+        "Find bytes, text or a 32-bit value in a DS game's code. Stops after 40 matches.",
+        "{\"path\":{\"type\":\"string\"},\"hex\":{\"type\":\"string\",\"description\":\"bytes with ?? as wildcard, e.g. 01 "
+        "20 ?? 47\"},\"text\":{\"type\":\"string\"},\"word\":{\"type\":\"string\",\"description\":\"32-bit value, e.g. "
+        "0x021A4C00 (finds pointers)\"},\"region\":{\"type\":\"string\",\"description\":\"all (default), arm9, arm7, "
+        "'overlay N' or file\"}}",
+        "path"));
+    cJSON_AddItemToArray(a, tool_def("patch_rom",
+        "Apply ARM/Thumb assembly or byte patches to a DS game. Always writes a patched COPY to a new file "
+        "after the user approves; the original is never changed. Each patch must give the bytes expected "
+        "there now, so read the code first.",
+        "{\"path\":{\"type\":\"string\"},\"output\":{\"type\":\"string\",\"description\":\"new .nds "
+        "file\"},\"description\":{\"type\":\"string\",\"description\":\"what the patch does, shown to the "
+        "user\"},\"patches\":{\"type\":\"array\",\"items\":{\"type\":\"object\",\"properties\":{\"address\":{\"type\":\"string\"},"
+        "\"region\":{\"type\":\"string\",\"description\":\"arm9, arm7, 'overlay N' or file (then address is a file "
+        "offset); default: found from the address\"},\"expect\":{\"type\":\"string\",\"description\":\"the bytes there "
+        "now in hex (at least the first "
+        "2)\"},\"mode\":{\"type\":\"string\",\"enum\":[\"arm\",\"thumb\"]},\"asm\":{\"type\":\"string\",\"description\":\"one "
+        "instruction per line\"},\"hex\":{\"type\":\"string\",\"description\":\"instead of "
+        "asm\"}},\"required\":[\"address\",\"expect\"]}}}",
+        "path,output,description,patches"));
+    cJSON_AddItemToArray(a, tool_def("pmd_rescue",
+        "Friend rescues in Pokemon Mystery Dungeon: Explorers of Time, Darkness and Sky, including ROM hacks of "
+        "them (not Red/Blue Rescue Team). action list: find these saves on the SD card and tell which ones have a "
+        "fainted team waiting for a rescue. action solve: answer the SOS with an A-OK mail inside the save, for the "
+        "save in path or, without path, for every waiting save; the user approves on screen and each save is backed "
+        "up first. Then the user picks Revive Team in the game's main menu. action code: only makes the A-OK password "
+        "for an SOS password the user typed, e.g. for a game cartridge.",
+        "{\"action\":{\"type\":\"string\",\"enum\":[\"list\",\"solve\",\"code\"]},"
+        "\"path\":{\"type\":\"string\",\"description\":\"a .sav file or a folder; default: the whole card\"},"
+        "\"sos_password\":{\"type\":\"string\",\"description\":\"action code: the 54 characters\"}}",
+        "action"));
     return a;
 }
 
 char *tools_run(const char *name, const cJSON *input, int *is_error)
 {
+    static char step[4][48];        // plat_step keeps the pointers of the last few
+    static int at;
+    at = (at + 1) & 3;
+    snprintf(step[at], sizeof(step[at]), "tool: %s", name);
+    plat_step(step[at]);
     *is_error = 0;
     if (!strcmp(name, "get_system_status")) return t_system_status(is_error);
     if (!strcmp(name, "list_directory")) return t_list_directory(input, is_error);
@@ -730,6 +821,10 @@ char *tools_run(const char *name, const cJSON *input, int *is_error)
     if (!strcmp(name, "remember")) return t_remember(input, is_error);
     if (!strcmp(name, "forget")) return t_forget(input, is_error);
     if (!strcmp(name, "get_play_stats")) return t_play_stats(is_error);
+    if (prog_handles(name)) return prog_run_tool(name, input, is_error, tools_normalize_path, tools_path_writable);
+    if (dl_handles(name)) return dl_run_tool(name, input, is_error, tools_normalize_path, tools_path_writable);
+    if (rescue_handles(name)) return rescue_run_tool(name, input, is_error, tools_normalize_path, tools_path_writable);
+    if (rom_handles(name)) return rom_run_tool(name, input, is_error, tools_normalize_path, tools_path_writable);
     if (hb_handles(name)) return hb_run(name, input, is_error, tools_normalize_path, tools_path_writable);
     return errf(is_error, "Unknown tool '%s'", name);
 }

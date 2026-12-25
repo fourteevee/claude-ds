@@ -31,6 +31,9 @@ bool config_load(char *err, int errn)
     g_cfg.allow_file_changes = true;
     g_cfg.save_logs = true;
     g_cfg.web_search = true;
+    copy_val(g_cfg.music, sizeof(g_cfg.music), "Lobby");
+    g_cfg.music_volume = 1;
+    copy_val(g_cfg.stt_model, sizeof(g_cfg.stt_model), "whisper-large-v3-turbo");
 
     char path[256];
     snprintf(path, sizeof(path), "%s%s", plat_sd_root(), CONFIG_REL_PATH);
@@ -69,6 +72,16 @@ bool config_load(char *err, int errn)
         }
         else if (!strcmp(k, "web_search")) g_cfg.web_search = atoi(v) != 0;
         else if (!strcmp(k, "theme")) g_cfg.dark_theme = !strcmp(v, "dark");
+        else if (!strcmp(k, "music")) {
+            bool ok = true;                 // it becomes a file name
+            for (const char *p = v; *p; p++) if (!isalnum((unsigned char)*p) && *p != '-' && *p != '_') ok = false;
+            copy_val(g_cfg.music, sizeof(g_cfg.music), ok && v[0] ? v : "off");
+        }
+        else if (!strcmp(k, "music_volume")) g_cfg.music_volume = !strcmp(v, "high") ? 3 : !strcmp(v, "medium") ? 2 : 1;
+        else if (!strcmp(k, "stt_url")) copy_val(g_cfg.stt_url, sizeof(g_cfg.stt_url), v);
+        else if (!strcmp(k, "stt_key")) copy_val(g_cfg.stt_key, sizeof(g_cfg.stt_key), v);
+        else if (!strcmp(k, "stt_model")) copy_val(g_cfg.stt_model, sizeof(g_cfg.stt_model), v);
+        else if (!strcmp(k, "stt_language")) copy_val(g_cfg.stt_language, sizeof(g_cfg.stt_language), v);
     }
     fclose(f);
 
@@ -85,7 +98,7 @@ bool config_is_secret_path(const char *rel)
     return strncasecmp(rel, CONFIG_REL_PATH, strlen(CONFIG_REL_PATH)) == 0;
 }
 
-static const char *SETTING_KEYS[] = { "model", "max_tokens", "effort", "web_search", "theme", "save_logs" };
+static const char *SETTING_KEYS[] = { "model", "max_tokens", "effort", "web_search", "theme", "save_logs", "music", "music_volume" };
 #define N_SETTING_KEYS (sizeof(SETTING_KEYS) / sizeof(SETTING_KEYS[0]))
 
 static void setting_line(size_t i, char *out, size_t n)
@@ -96,7 +109,9 @@ static void setting_line(size_t i, char *out, size_t n)
         case 2: snprintf(out, n, "effort = %s\n", g_cfg.effort[0] ? g_cfg.effort : "default"); break;
         case 3: snprintf(out, n, "web_search = %d\n", g_cfg.web_search ? 1 : 0); break;
         case 4: snprintf(out, n, "theme = %s\n", g_cfg.dark_theme ? "dark" : "light"); break;
-        default: snprintf(out, n, "save_logs = %d\n", g_cfg.save_logs ? 1 : 0); break;
+        case 5: snprintf(out, n, "save_logs = %d\n", g_cfg.save_logs ? 1 : 0); break;
+        case 6: snprintf(out, n, "music = %s\n", g_cfg.music); break;
+        default: snprintf(out, n, "music_volume = %s\n", g_cfg.music_volume == 3 ? "high" : g_cfg.music_volume == 2 ? "medium" : "low"); break;
     }
 }
 

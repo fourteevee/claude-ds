@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 
 #include <dswifi9.h>
@@ -16,12 +17,16 @@
 #include "applog.h"
 #include "claude.h"
 #include "config.h"
+#include "gallery.h"
+#include "music.h"
 #include "net.h"
 #include "palette.h"
 #include "photo.h"
 #include "platform.h"
 #include "png.h"
 #include "ui.h"
+#include "voice.h"
+#include "wifi_fix.h"
 
 _Static_assert(C_COUNT <= PHOTO_PAL_BASE, "UI colours overlap the photo palette");
 
@@ -60,16 +65,161 @@ typedef struct {
 } screen_t;
 static screen_t s_scr_top, s_scr_bot;
 
-static void vblank_handler(void) { s_vblanks++; }
+// ---------------------------------------------------------------- freeze watch
+// A hang shows no crash screen by itself. So the vblank interrupt watches the main loop,
+// and the main loop watches the worker: when one of them stands still for too long, a
+// report says where each thread is (addresses for addr2line) and what it was doing.
+#define MAIN_STALL (25 * 60)            // vblanks; the slowest thing the main loop does itself takes a few seconds
+#define WORKER_STALL (150 * 60)         // longer than any network or program time limit
+#define STEPS 3
+static volatile unsigned long s_main_beat, s_worker_beat;
+static const char *volatile s_steps[STEPS];     // newest first
+static cothread_t s_main_thread = -1, s_worker_thread = -1;
+static bool s_worker_reported;
+
+static void step(const char *what)
+{
+    for (int i = STEPS - 1; i > 0; i--) s_steps[i] = s_steps[i - 1];
+    s_steps[0] = what;
+}
+void plat_step(const char *what)
+{
+    step(what);
+    s_worker_beat = s_vblanks;
+    applog_line("step", what);
+}
+
+extern uint8_t __text_start[], __text_end[], __sp_usr[];       // linker script
+
+// Is v an address that a call returns to? Reads the instruction before it.
+static bool is_return(uint32_t v)
+{
+    uint32_t a = v & ~1u;
+    if (a < (uint32_t)__text_start + 4 || a >= (uint32_t)__text_end) return false;
+    if (v & 1) {
+        uint16_t h1 = *(u16 *)(a - 4), h2 = *(u16 *)(a - 2);
+        return ((h1 & 0xF800) == 0xF000 && (h2 & 0xE800) == 0xE800) || (h2 & 0xFF87) == 0x4780;
+    }
+    if (a & 3) return false;
+    uint32_t w = *(u32 *)(a - 4);
+    return (w & 0x0F000000) == 0x0B000000 || (w & 0xFE000000) == 0xFA000000 || (w & 0x0FFFFFF0) == 0x012FFF30;
+}
+
+static char *put_str(char *o, const char *s) { while (*s) *o++ = *s++; *o = '\0'; return o; }
+static char *put_hex(char *o, uint32_t v)
+{
+    int sh = 28;
+    while (sh > 0 && !(v >> sh)) sh -= 4;
+    for (; sh >= 0; sh -= 4) *o++ = "0123456789abcdef"[v >> sh & 15];
+    *o = '\0';
+    return o;
+}
+
+// "M pc lr w<signal>: return addresses found on its stack". No printf: this also runs in an interrupt.
+#define THREAD_REPORT 180
+static uint32_t __attribute__((naked, noinline, target("arm"))) thread_sp(void)      // while in an interrupt
+{
+    asm volatile("mrs r1, cpsr\n msr cpsr_c, #0xDF\n mov r0, sp\n msr cpsr_c, r1\n bx lr\n");
+}
+static void thread_report(char *o, char name, cothread_t id, uint32_t lo, uint32_t hi)
+{
+    const cothread_info_t *t = (const cothread_info_t *)id;
+    uint32_t sp = t->cpu.sp;
+    *o++ = name;
+    if (cothread_get_current() == id) {         // running right now: nothing of it was saved
+        o = put_str(o, " running");
+        sp = thread_sp();
+    } else {
+        o = put_str(o, " "); o = put_hex(o, t->cpu.pc);
+        o = put_str(o, " "); o = put_hex(o, t->cpu.lr);
+        o = put_str(o, " w"); o = put_hex(o, t->wait_signal_id);
+    }
+    o = put_str(o, ":");
+    if (sp < lo || sp > hi || (sp & 3)) { o = put_str(o, " sp="); put_hex(o, sp); return; }
+    int n = 0;
+    for (uint32_t p = sp; p < hi && n < 12; p += 4) {
+        uint32_t v = *(u32 *)p;
+        if (is_return(v)) { o = put_str(o, " "); o = put_hex(o, v); n++; }
+    }
+}
+static void worker_report(char *o)
+{
+    const cothread_info_t *t = (const cothread_info_t *)s_worker_thread;
+    uint32_t a = (uint32_t)t->stack_base, b = (uint32_t)t->stack_top;
+    thread_report(o, 'W', s_worker_thread, a < b ? a : b, a < b ? b : a);
+}
+
+static void __attribute__((noreturn)) freeze_screen(void)
+{
+    static char m[THREAD_REPORT], w[THREAD_REPORT];
+    REG_IME = 0;
+    thread_report(m, 'M', s_main_thread, (uint32_t)__dtcm_start, (uint32_t)__sp_usr);
+    if (s_worker_running && !s_worker_done && s_worker_thread != -1) worker_report(w);
+    gfx_noclip(&s_top);
+    gfx_fill(&s_top, 0, 0, SCREEN_W, SCREEN_H, C_HEADER);
+    gfx_text(&s_top, 4, 4, APP_NAME " " APP_VERSION " stopped responding.", -1, C_HEADER_TXT, true);
+    gfx_text(&s_top, 4, 18, "Please take a photo of this screen. Then", -1, C_HEADER_TXT, false);
+    gfx_text(&s_top, 4, 29, "hold the power button to switch off.", -1, C_HEADER_TXT, false);
+    int y = 46;
+    for (int i = 0; i < STEPS; i++, y += 11) if (s_steps[i]) gfx_text(&s_top, 4, y, s_steps[i], -1, C_HEADER_DIM, false);
+    const char *txt[2] = { m, w };
+    for (int k = 0; k < 2; k++, y += 4)
+        for (const char *p = txt[k]; *p; y += 11) {     // 41 characters per line, broken at spaces
+            int n = (int)strlen(p);
+            if (n > 41) for (n = 41; n > 1 && p[n] != ' '; n--) { }
+            gfx_text(&s_top, 4, y, p, n, C_HEADER_TXT, false);
+            p += n;
+            while (*p == ' ') p++;
+        }
+    DC_FlushRange(s_top_px, sizeof(s_top_px));
+    for (int p = 0; p < 2; p++) {
+        const u16 *src = (const u16 *)s_top_px;
+        u16 *dst = (u16 *)(s_scr_top.vram + p * 0x10000);
+        for (size_t i = 0; i < sizeof(s_top_px) / 2; i++) dst[i] = src[i];
+    }
+    for (;;) { }
+}
+
+static void vblank_handler(void)       // an interrupt handler, on the small interrupt stack
+{
+    s_vblanks++;
+    if (s_main_beat && s_vblanks - s_main_beat > MAIN_STALL) freeze_screen();
+}
+
+// Called by the main loop: the rest of the app still runs, so this one only goes into the chat.
+static void watch_worker(void)
+{
+    if (!s_worker_running || s_worker_done || s_worker_reported || s_worker_thread == -1) return;
+    if (s_vblanks - s_worker_beat < WORKER_STALL) return;
+    static char m[THREAD_REPORT + 200], w[THREAD_REPORT];
+    s_worker_reported = true;
+    worker_report(w);
+    snprintf(m, sizeof(m), "This task seems to be stuck. Please take a photo of this message, then restart.\n%s / %s\n%s",
+             s_steps[0] ? s_steps[0] : "-", s_steps[1] ? s_steps[1] : "-", w);
+    ui_add_message('e', m, NULL, 0, 0);
+}
 
 // ---------------------------------------------------------------- platform API
 const char *plat_sd_root(void) { return "sd:/"; }
 unsigned long plat_millis(void) { return (unsigned long)((unsigned long long)s_vblanks * 1000ULL / 60ULL); }
-void plat_yield(void) { cothread_yield(); }
-bool plat_cancelled(void) { return s_cancel; }
+void plat_yield(void) { s_worker_beat = s_vblanks; cothread_yield(); }
+bool plat_cancelled(void) { s_worker_beat = s_vblanks; return s_cancel; }
 void plat_lock(void) { comutex_acquire(&s_mutex); }
 void plat_unlock(void) { comutex_release(&s_mutex); }
-void plat_status(const char *msg) { ui_set_status(msg); }
+// Kept up to date by the main loop, which also does the reconnecting.
+static volatile bool s_online, s_wifi_restart;
+bool plat_wait_online(unsigned long ms)
+{
+    unsigned long t0 = plat_millis();
+    while (!s_online || s_wifi_restart) {
+        if (plat_millis() - t0 >= ms || plat_cancelled()) return false;
+        cothread_yield_irq(IRQ_VBLANK);
+    }
+    return true;
+}
+void plat_wifi_restart(void) { s_wifi_restart = true; }
+
+void plat_status(const char *msg) { s_worker_beat = s_vblanks; ui_set_status(msg); }
 
 int plat_battery_percent(bool *charging)
 {
@@ -86,7 +236,7 @@ int plat_battery_percent(bool *charging)
 
 void plat_wifi_info(char *buf, size_t n)
 {
-    if (Wifi_AssocStatus() != ASSOCSTATUS_ASSOCIATED) { snprintf(buf, n, "not connected"); return; }
+    if (!s_online) { snprintf(buf, n, "not connected"); return; }
     struct in_addr gw, sn, d1, d2;
     struct in_addr ip = Wifi_GetIPInfo(&gw, &sn, &d1, &d2);
     unsigned char rssi = 0;
@@ -98,27 +248,35 @@ void plat_transcript(char role, const char *text)
 {
     const char *tag = role == 'u' ? "You" : role == 'c' ? "Claude" : role == 't' ? "tool"
                     : role == 'e' ? "error" : role == 'd' ? "debug" : "info";
-    applog_line(tag, text);
+    // The log must not quietly keep a copy of a session that the user did not save:
+    // what was said and what the tools returned goes in only for saved ones.
+    bool content = role == 'u' || role == 'c' || role == 't' || (role == 'd' && !strncmp(text, "tool result", 11));
+    if (!content || claude_chat_saved()) applog_line(tag, text);
     if (role != 'd') ui_add_message(role, text, NULL, 0, 0);
 }
 
 void plat_show(char role, const char *text) { ui_add_message(role, text, NULL, 0, 0); }
 void plat_stream_begin(void) { ui_stream_begin(); }
 void plat_stream_text(const char *delta) { ui_stream_append(delta); }
-void plat_stream_end(const char *full_text) { ui_stream_end(); applog_line("Claude", full_text); }
+void plat_stream_end(const char *full_text) { ui_stream_end(); if (claude_chat_saved()) applog_line("Claude", full_text); }
 void plat_quick_replies(char opts[][24], int n) { ui_set_quick_replies(opts, n, false); }
 
-bool plat_confirm(const char *question)
+static bool confirm(const char *question, bool risky)
 {
-    applog_line("approval asked", question);
+    applog_line(risky ? "approval asked (unchecked source)" : "approval asked",
+                claude_chat_saved() ? question : "(details left out: session not saved)");
     ui_set_status("Waiting for your approval");
-    ui_confirm_begin(question);
-    while (ui_confirm_result() < 0) cothread_yield();
+    if (risky) ui_confirm_risky_begin(question);
+    else ui_confirm_begin(question);
+    while (ui_confirm_result() < 0) plat_yield();
     bool ok = ui_confirm_result() == 1;
     applog_line("approval", ok ? "allowed" : "denied");
     ui_set_status("Thinking");
     return ok;
 }
+
+bool plat_confirm(const char *question) { return confirm(question, false); }
+bool plat_confirm_risky(const char *question) { return confirm(question, true); }
 
 // ---------------------------------------------------------------- video
 static void apply_palette(void)
@@ -181,6 +339,7 @@ static int worker(void *arg)
     if (s_send_jpeg) imgs[n++] = (claude_image){ s_send_jpeg, s_send_jpeg_len, "image/jpeg" };
     if (s_send_png) imgs[n++] = (claude_image){ s_send_png, s_send_png_len, "image/png" };
     s_worker_ok = claude_send(s_send_text, imgs, n);
+    step("reply finished");
     free(s_send_text);
     free(s_send_png);
     free(s_send_jpeg);
@@ -203,9 +362,12 @@ static void start_worker(void)
     s_cancel = false;
     s_worker_done = false;
     s_worker_running = true;
+    s_worker_reported = false;
+    s_worker_beat = s_vblanks;
     disableSleep();              // closing the lid must not cut a reply off; we sleep afterwards
     ui_set_busy(true);
-    if (cothread_create(worker, NULL, 64 * 1024, COTHREAD_DETACHED) < 0) {
+    s_worker_thread = cothread_create(worker, NULL, 64 * 1024, COTHREAD_DETACHED);
+    if (s_worker_thread == -1) {
         // Out of memory for the thread: undo the busy state instead of hanging.
         free(s_send_text); free(s_send_png); free(s_send_jpeg);
         s_send_text = NULL;
@@ -214,6 +376,155 @@ static void start_worker(void)
         s_worker_done = true;      // the main loop cleans up as after a normal run
         g_claude_net_failure = false;
         ui_add_message('e', "Not enough memory to start the request. Try a new chat.", NULL, 0, 0);
+    }
+}
+
+// ---------------------------------------------------------------- voice input
+// The music fades out first, then the microphone records into s_rec, then the
+// worker thread sends it and the text goes to the cursor.
+#define MIC_HALF 2048           // bytes per half of the double buffer: 64 ms
+enum { V_OFF, V_FADE, V_RECORD, V_SEND };
+static volatile int s_voice = V_OFF;
+static uint8_t s_mic_buf[MIC_HALF * 2] __attribute__((aligned(32)));
+static int16_t *s_rec;
+static volatile size_t s_rec_n;                  // samples so far
+static int s_mic_lvl;
+static unsigned long s_voice_t0;
+static int s_rec_rate;
+static char *s_voice_text;
+static char s_voice_err[240];
+#define REC_MAX ((size_t)VOICE_RATE * VOICE_MAX_SECS)
+
+// Runs in an interrupt each time half of the double buffer is full.
+static void mic_block(void *done, int len)
+{
+    size_t n = (size_t)len / 2, at = s_rec_n;
+    DC_InvalidateRange(done, (u32)len);
+    if (s_voice != V_RECORD || !s_rec || at + n > REC_MAX) return;   // a late block after stopping
+    memcpy(s_rec + at, done, n * 2);
+    s_rec_n = at + n;
+}
+
+static int voice_worker(void *arg)
+{
+    (void)arg;
+    s_voice_err[0] = '\0';
+    int loud = voice_clean(s_rec, s_rec_n);
+    if (loud < VOICE_SILENCE) snprintf(s_voice_err, sizeof(s_voice_err), "I didn't hear anything (level %d). Speak close to the microphone.", loud);
+    else voice_transcribe(s_rec, s_rec_n, s_rec_rate, &s_voice_text, s_voice_err, sizeof(s_voice_err));
+    s_worker_done = true;
+    return 0;
+}
+
+static void voice_end(void)
+{
+    s_voice = V_OFF;                // first: mic_block() may still be called once
+    free(s_rec);
+    s_rec = NULL;
+    free(s_voice_text);
+    s_voice_text = NULL;
+    ui_mic_show(UI_MIC_OFF, 0, 0, 0);
+    music_hold(false);
+}
+
+static void voice_start(void)
+{
+    const char *why;
+    if (!voice_configured(&why)) {
+        char t[700];
+        snprintf(t, sizeof(t), "%s\n\nClaude's API takes no audio, so a speech service turns it into text first. "
+                 "On a PC, add its address and your key for it to config.ini (stt_url, stt_key); config.ini.example shows how. "
+                 "Your recordings are sent to that service.", why);
+        ui_show_info("Voice input", t);
+        return;
+    }
+    s_rec = malloc(REC_MAX * 2);
+    if (!s_rec) { ui_add_message('e', "Not enough memory to record.", NULL, 0, 0); return; }
+    s_rec_n = 0;
+    s_voice = V_FADE;
+    s_voice_t0 = plat_millis();
+    music_hold(true);
+    ui_mic_show(UI_MIC_WAIT, 0, 0, VOICE_MAX_SECS);
+}
+
+static void voice_stop_recording(void)
+{
+    soundMicOff();
+    unsigned long ms = plat_millis() - s_voice_t0;
+    // Should the console not keep up with 16 kHz, use the speed it really had.
+    s_rec_rate = VOICE_RATE;
+    if (ms > 1500) {
+        int real = (int)((unsigned long long)s_rec_n * 1000 / ms);
+        if (real > 6000 && real < VOICE_RATE * 92 / 100) s_rec_rate = real;
+    }
+}
+
+static void voice_cancel(void)
+{
+    if (s_voice == V_SEND) { s_cancel = true; return; }      // the worker notices and ends
+    if (s_voice == V_RECORD) voice_stop_recording();
+    if (s_voice != V_OFF) voice_end();
+}
+
+static void voice_send(void)
+{
+    if (s_voice != V_RECORD) return;
+    s_voice = V_SEND;               // first: no more samples are added from here on
+    voice_stop_recording();
+    s_cancel = false;
+    s_worker_done = false;
+    s_worker_running = true;
+    s_worker_ok = true;
+    disableSleep();
+    ui_mic_show(UI_MIC_BUSY, 0, 0, VOICE_MAX_SECS);
+    s_worker_reported = false;
+    s_worker_beat = s_vblanks;
+    s_worker_thread = cothread_create(voice_worker, NULL, 64 * 1024, COTHREAD_DETACHED);
+    if (s_worker_thread == -1) {
+        snprintf(s_voice_err, sizeof(s_voice_err), "Not enough memory.");
+        s_worker_done = true;
+    }
+}
+
+// The worker has finished (called by the main loop, SD card free again).
+static void voice_finish(void)
+{
+    char m[320];
+    if (s_cancel) { }               // cancelled: not even a text that still arrived
+    else if (s_voice_text && s_voice_text[0]) ui_insert_text(s_voice_text);
+    else {
+        snprintf(m, sizeof(m), "Voice input: %s", s_voice_err[0] ? s_voice_err : "no words were recognized.");
+        ui_add_message('e', m, NULL, 0, 0);
+    }
+    snprintf(m, sizeof(m), "voice input: %u samples at %d Hz, %s", (unsigned)s_rec_n, s_rec_rate,
+             s_cancel ? "cancelled" : s_voice_text ? "ok" : s_voice_err);
+    applog_line("info", m);
+    voice_end();
+}
+
+static void voice_tick(void)
+{
+    if (s_voice == V_FADE && music_silent() && plat_millis() - s_voice_t0 > 100) {
+        DC_FlushRange(s_mic_buf, sizeof(s_mic_buf));
+        s_voice_t0 = plat_millis();
+        s_voice = V_RECORD;
+        if (!soundMicRecord(s_mic_buf, sizeof(s_mic_buf), MicFormat_12Bit, VOICE_RATE, mic_block)) {
+            voice_end();
+            ui_add_message('e', "The microphone could not start.", NULL, 0, 0);
+            return;
+        }
+    }
+    if (s_voice != V_RECORD) return;
+    size_t n = s_rec_n;
+    int lvl = n >= 1024 ? voice_level(s_rec + n - 1024, 1024) : 0;
+    // Falls slowly, so that the meter can be read.
+    s_mic_lvl = lvl > s_mic_lvl ? lvl : s_mic_lvl > 0 && (s_vblanks & 3) == 0 ? s_mic_lvl - 1 : s_mic_lvl;
+    unsigned long secs = (plat_millis() - s_voice_t0) / 1000;
+    ui_mic_show(UI_MIC_LISTEN, s_mic_lvl, (int)secs, VOICE_MAX_SECS);
+    if (n + MIC_HALF / 2 > REC_MAX || secs > VOICE_MAX_SECS) voice_send();
+    else if (n == 0 && secs >= 3) {
+        voice_cancel();
+        ui_add_message('e', "The microphone sent no sound.", NULL, 0, 0);
     }
 }
 
@@ -230,6 +541,17 @@ static void battery_check(void)
     }
 }
 
+static void attach_photo(uint8_t *jpg, size_t len, const uint8_t *thumb)     // takes over jpg
+{
+    free(s_photo_jpeg);
+    s_photo_jpeg = jpg;
+    s_photo_jpeg_len = len;
+    ui_set_photo(thumb);
+    char m[80];
+    snprintf(m, sizeof(m), "photo attached (%u bytes JPEG)", (unsigned)len);
+    applog_line("info", m);
+}
+
 static void keep_for_retry(void)
 {
     free(s_last_text); free(s_last_png); free(s_last_jpeg);
@@ -242,7 +564,10 @@ static void keep_for_retry(void)
 
 static void send_message(void)
 {
-    const char *text = ui_get_text();
+    char text[UI_INPUT_MAX + 1];
+    snprintf(text, sizeof(text), "%s", ui_get_text());
+    size_t tl = strlen(text);
+    while (tl && text[tl - 1] == ' ') text[--tl] = '\0';       // the space after a swiped word
     s_send_text = strdup(text);
     s_send_png = s_send_jpeg = NULL;
     s_send_png_len = s_send_jpeg_len = 0;
@@ -256,7 +581,7 @@ static void send_message(void)
         for (int i = 0; i < 4; i++) pal[i + 1] = palette_rgb[C_PEN0 + i];
         s_send_png = png_encode_indexed(ui_get_canvas(), CANVAS_W, CANVAS_H, 2, pal, 5, &s_send_png_len);
         ui_make_thumb(thumb);
-        if (s_send_png) applog_save_png(s_send_png, s_send_png_len, name, sizeof(name));
+        if (s_send_png && claude_chat_saved()) applog_save_png(s_send_png, s_send_png_len, name, sizeof(name));
     }
     if (photo) {
         s_send_jpeg = s_photo_jpeg;            // ownership moves to the worker
@@ -266,7 +591,7 @@ static void send_message(void)
     snprintf(logline, sizeof(logline), "%s%s%s%s", drawing ? "[drawing " : "", drawing ? name : "", drawing ? "] " : "",
              photo ? "[photo] " : "");
     strncat(logline, text, sizeof(logline) - strlen(logline) - 1);
-    applog_line("You", logline);
+    applog_line("You", claude_chat_saved() ? logline : "(message in a session that is not saved)");
     if (photo) ui_add_message('u', text, ui_photo_thumb(), PHOTO_TW, PHOTO_TH);
     else ui_add_message('u', text, drawing ? thumb : NULL, THUMB_W, THUMB_H);
     ui_clear_input();
@@ -351,14 +676,47 @@ static uint32_t map_keys(uint32_t k)
 }
 
 // ---------------------------------------------------------------- camera
-static void camera_wait_idle(void)
+// The camera delivers its pictures into a small FIFO that NDMA empties. When something else
+// holds the memory bus for too long (copying a whole screen does), the FIFO overflows: the
+// camera stops with an error and the NDMA waits for the rest forever. So the top screen is
+// only copied between two pictures, and every wait looks for the error and has a time limit.
+#define CAM_TIMEOUT 90              // vblanks; in the dark one picture can take a quarter of a second
+static unsigned long s_cam_t0;
+static unsigned s_cam_errors;
+
+static bool camera_start(u16 *buf, u8 mode)
 {
-    while (ndmaBusy(CAM_NDMA)) cothread_yield_irq(IRQ_VBLANK);
-    cameraStopTransfer();
+    s_cam_t0 = s_vblanks;
+    return cameraStartTransfer(buf, mode, CAM_NDMA);
 }
 
-// Takes a 640x480 picture and attaches a 320x240 JPEG of it to the next message.
-static bool camera_capture(void)
+// 1: the picture is still coming in, 0: it is complete, -1: it failed. After 0 and -1 the camera is stopped.
+static int camera_poll(void)
+{
+    if (!ndmaBusy(CAM_NDMA)) { cameraStopTransfer(); return 0; }
+    if (!(REG_CAM_CNT & CAM_CNT_TRANSFER_ERROR) && s_vblanks - s_cam_t0 < CAM_TIMEOUT) return 1;
+    REG_NDMA_CR(CAM_NDMA) = 0;
+    cameraStopTransfer();
+    REG_CAM_CNT |= CAM_CNT_TRANSFER_FLUSH;
+    s_cam_errors++;
+    return -1;
+}
+
+static bool camera_wait(void)
+{
+    int p;
+    while ((p = camera_poll()) > 0) { cothread_yield_irq(IRQ_VBLANK); s_main_beat = s_vblanks; music_tick(); }
+    return p == 0;
+}
+
+// Draws and shows the top screen if it changed. Only while the camera is stopped.
+static void camera_top(void)
+{
+    if (ui_render_top(&s_top, plat_millis())) present(&s_scr_top, s_top_px);
+}
+
+// Takes a 640x480 picture and attaches a 320x240 JPEG of it to the next message. NULL or why it failed.
+static const char *camera_capture(void)
 {
     // The capture buffer is filled by NDMA behind the data cache, so it must own
     // whole cache lines (32 bytes): invalidating a line shared with another
@@ -367,37 +725,37 @@ static bool camera_capture(void)
     uint16_t *yuv = memalign(32, 640 * 480 * 2);
     uint8_t *rgb = malloc(640 * 480 * 3);
     uint8_t *small = malloc(SEND_W * SEND_H * 3);
-    bool ok = false;
+    const char *why = "there is not enough memory";
     if (yuv && rgb && small) {
-        DC_FlushRange(yuv, 640 * 480 * 2);
-        if (cameraStartTransfer(yuv, MCUREG_APT_SEQ_CMD_CAPTURE, CAM_NDMA)) {
-            camera_wait_idle();
+        bool got = false;
+        for (int i = 0; i < 5 && !got; i++) {
+            DC_FlushRange(yuv, 640 * 480 * 2);
+            got = camera_start(yuv, MCUREG_APT_SEQ_CMD_CAPTURE) && camera_wait();
+        }
+        why = "the camera did not deliver a picture";
+        if (got) {
             DC_InvalidateRange(yuv, 640 * 480 * 2);
             photo_yuv422_to_rgb(yuv, rgb, 640, 480);
             photo_half(rgb, 640, 480, small);
             size_t len = 0;
             uint8_t *jpg = photo_jpeg(small, SEND_W, SEND_H, 80, &len);
+            why = "there is not enough memory";
             if (jpg) {
                 static uint8_t thumb[PHOTO_TW * PHOTO_TH];
                 photo_thumb(small, SEND_W, SEND_H, thumb, PHOTO_TW, PHOTO_TH);
-                free(s_photo_jpeg);
-                s_photo_jpeg = jpg;
-                s_photo_jpeg_len = len;
-                ui_set_photo(thumb);
-                ok = true;
-                char m[80];
-                snprintf(m, sizeof(m), "photo taken (%u bytes JPEG)", (unsigned)len);
-                applog_line("info", m);
+                attach_photo(jpg, len, thumb);
+                why = NULL;
             }
         }
     }
     free(yuv); free(rgb); free(small);
-    return ok;
+    return why;
 }
 
 // Camera mode: live preview on the bottom screen, A takes the photo.
 static void camera_run(void)
 {
+    step("camera: start");
     if (!cameraInit()) { ui_add_message('e', "The camera could not start.", NULL, 0, 0); return; }
     CameraDevice dev = CAMERA_OUTER;
     if (!cameraSelect(dev)) { cameraDeinit(); ui_add_message('e', "The camera could not start.", NULL, 0, 0); return; }
@@ -405,32 +763,58 @@ static void camera_run(void)
     u16 *view = bgGetGfxPtr(bg);
     memset(view, 0, 256 * 192 * 2);
     ui_set_banner("A: take photo   X: flip camera   B: back");
-    bool taken = false, done = false;
-    while (!done) {
+    step("camera: preview");
+    bool taken = false, running = false;
+    int failed = 0;                 // pictures in a row
+    const char *why = NULL;
+    s_cam_errors = 0;
+    while (1) {
         cothread_yield_irq(IRQ_VBLANK);
+        s_main_beat = s_vblanks;
         flip_if_pending(&s_scr_top);
         bgUpdate();
-        if (!ndmaBusy(CAM_NDMA) || !cameraTransferActive())
-            cameraStartTransfer(view, MCUREG_APT_SEQ_CMD_PREVIEW, CAM_NDMA);
+        music_tick();
+        int p = running ? camera_poll() : 0;
+        if (p <= 0) {
+            failed = p < 0 ? failed + 1 : 0;
+            if (failed >= 10) { why = "the camera stopped sending pictures"; break; }
+            camera_top();
+            running = camera_start(view, MCUREG_APT_SEQ_CMD_PREVIEW);
+        }
         scanKeys();
         u32 d = keysDown();
         if (d & KEY_X) {
-            camera_wait_idle();
+            if (running) camera_wait();
+            running = false;
             dev = dev == CAMERA_OUTER ? CAMERA_INNER : CAMERA_OUTER;
             cameraSelect(dev);
         } else if (d & (KEY_B | KEY_Y | KEY_SELECT)) {
-            done = true;
+            break;
         } else if (d & (KEY_A | KEY_L | KEY_R)) {
+            if (running) camera_wait();
+            running = false;
+            step("camera: photo");
             ui_set_banner("Taking photo...");
-            if (ui_render_top(&s_top, plat_millis())) present(&s_scr_top, s_top_px);
-            camera_wait_idle();
-            taken = camera_capture();
-            if (!taken) ui_add_message('e', "Could not take the photo (out of memory?).", NULL, 0, 0);
-            done = true;
+            cothread_yield_irq(IRQ_VBLANK);     // a frame drawn before may still wait to be shown
+            flip_if_pending(&s_scr_top);
+            camera_top();
+            cothread_yield_irq(IRQ_VBLANK);
+            flip_if_pending(&s_scr_top);
+            bgUpdate();
+            why = camera_capture();
+            taken = !why;
+            break;
         }
-        if (ui_render_top(&s_top, plat_millis())) present(&s_scr_top, s_top_px);
     }
-    camera_wait_idle();
+    step("camera: stop");
+    char m[120];
+    snprintf(m, sizeof(m), "camera: %s, %u pictures lost", why ? why : taken ? "photo taken" : "closed", s_cam_errors);
+    main_log("info", m);
+    if (why) {
+        snprintf(m, sizeof(m), "No photo: %s. Please try again.", why);
+        ui_add_message('e', m, NULL, 0, 0);
+    }
+    if (running) camera_wait();
     cameraDeinit();
     // Back to the 8-bit double-buffered bottom screen: draw page 0 before showing it.
     s_scr_bot.bg = bgInitSub(3, BgType_Bmp8, BgSize_B8_256x256, 0, 0);
@@ -443,6 +827,61 @@ static void camera_run(void)
     dmaCopy(s_bot_px, s_scr_bot.vram, sizeof(s_bot_px));
     bgSetMapBase(s_scr_bot.bg, 0);
     if (taken) ui_add_message('i', "Photo attached. Add a question, then press Send.", NULL, 0, 0);
+}
+
+// ---------------------------------------------------------------- photos from the SD card
+static void still_alive(void) { s_main_beat = s_vblanks; }
+
+// Shows a line on the top screen before something that takes a moment.
+static void banner_now(const char *text)
+{
+    ui_set_banner(text);
+    cothread_yield_irq(IRQ_VBLANK);
+    flip_if_pending(&s_scr_top);
+    camera_top();
+    cothread_yield_irq(IRQ_VBLANK);
+    flip_if_pending(&s_scr_top);
+    bgUpdate();
+}
+
+static void open_photos(void)
+{
+    step("photos: search");
+    banner_now("Looking for photos...");
+    int n = gallery_scan(still_alive);
+    ui_set_banner(NULL);
+    if (n) ui_show_photos(n);
+    else ui_show_info("Photos", "There are no JPEG photos in /DCIM, /photo, /pictures, /images or /downloads on the SD card.\n\n"
+                                "In the DSi Camera, photos can be copied to the SD card.");
+}
+
+// One preview per frame, so that the picker can be used while they appear.
+static void photos_tick(void)
+{
+    static uint8_t px[GRID_TW * GRID_TH];
+    int i = ui_photo_wanted();
+    if (i < 0) return;
+    step("photos: preview");
+    bool ok = gallery_thumb(i, px, GRID_TW, GRID_TH);
+    ui_photo_cell(i, gallery_name(i), ok ? px : NULL);
+}
+
+static void pick_photo(int i)
+{
+    static uint8_t thumb[PHOTO_TW * PHOTO_TH];
+    uint8_t *jpg;
+    size_t len;
+    char err[100] = "", m[200];
+    step("photos: load");
+    banner_now("Loading the photo...");
+    if (gallery_load(i, &jpg, &len, thumb, PHOTO_TW, PHOTO_TH, err, sizeof(err))) {
+        attach_photo(jpg, len, thumb);
+        ui_add_message('i', "Photo attached. Add a question, then press Send.", NULL, 0, 0);
+    } else {
+        snprintf(m, sizeof(m), "%s cannot be used: %s.", gallery_name(i), err);
+        ui_add_message('e', m, NULL, 0, 0);
+    }
+    ui_set_banner(NULL);
 }
 
 // ---------------------------------------------------------------- menus
@@ -461,19 +900,52 @@ static void open_chats(void)
     ui_show_chats(ptrs, s_nchats);
 }
 
+// A new, empty conversation and an empty screen.
+static void clear_session(void)
+{
+    claude_reset();
+    ui_clear_transcript();
+    ui_clear_input();
+    ui_set_quick_replies(NULL, 0, false);
+    free(s_photo_jpeg);
+    s_photo_jpeg = NULL;
+    free(s_last_text); free(s_last_png); free(s_last_jpeg);
+    s_last_text = NULL;
+    s_last_png = s_last_jpeg = NULL;
+}
+
 static void load_chat(int idx)
 {
     if (idx < 0 || idx >= s_nchats) return;
-    ui_clear_transcript();
+    clear_session();
     if (claude_load_chat(s_chats[idx].file)) {
         char m[96];
-        snprintf(m, sizeof(m), "Reopened the chat from %s.", s_chats[idx].when);
+        ui_leave_title();
+        snprintf(m, sizeof(m), "Loaded the session from %s. It keeps saving as you go on.", s_chats[idx].when);
         ui_add_message('i', m, NULL, 0, 0);
-        main_log("info", m);
+        main_log("info", "saved session loaded");
     } else {
         claude_reset();
-        ui_add_message('e', "Could not open that chat.", NULL, 0, 0);
+        ui_show_info("Load session", "That session could not be opened. The file may be damaged.");
     }
+}
+
+static void delete_chat(int idx)
+{
+    if (idx < 0 || idx >= s_nchats) return;
+    bool ok = claude_delete_chat(s_chats[idx].file);
+    main_log("info", ok ? "saved session deleted" : "a saved session could not be deleted");
+    open_chats();
+    if (!ok) ui_show_info("Delete session", "The file could not be deleted.");
+}
+
+static bool save_session(void)
+{
+    bool ok = claude_save_chat();           // shows a message itself when it fails
+    if (ok) ui_add_message('i', claude_has_messages() ? "Session saved. It keeps saving after every reply."
+                                                      : "This session will be saved from the first message on.", NULL, 0, 0);
+    main_log("info", ok ? "session saved by the user" : "saving the session failed");
+    return ok;
 }
 
 static const char *MODELS[] = { "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5", "claude-fable-5-2", NULL };
@@ -486,6 +958,11 @@ static const char *EFFORTS[] = { "Default", "Low", "Medium", "High" };
 static const char *ONOFF[] = { "On", "Off" };
 static const char *THEMES[] = { "Light", "Dark" };
 static int s_n_models;
+// Tracks on the card (tools/gen_music.py); a name from config.ini can be a sixth one.
+static const char *TRACKS[7] = { "Off", "Lobby", "Paper", "Waltz", "Night", "Marble", NULL };
+static char s_custom_track[32];
+static int s_n_tracks;
+static const char *VOLUMES[] = { "Low", "Medium", "High" };
 
 static void open_settings(void)
 {
@@ -508,15 +985,39 @@ static void open_settings(void)
         s_n_tokens = 5;
     }
     int ei = !strcmp(g_cfg.effort, "low") ? 1 : !strcmp(g_cfg.effort, "medium") ? 2 : !strcmp(g_cfg.effort, "high") ? 3 : 0;
-    ui_setting_row rows[6] = {
+    int mu = -1;
+    s_n_tracks = 6;
+    for (int i = 0; i < 6; i++) if (!strcasecmp(g_cfg.music, TRACKS[i])) mu = i;
+    if (mu < 0) {
+        snprintf(s_custom_track, sizeof(s_custom_track), "%s", g_cfg.music);
+        TRACKS[6] = s_custom_track;
+        mu = 6;
+        s_n_tracks = 7;
+    }
+    ui_setting_row rows[8] = {
         { "Model", MODEL_LABELS, s_n_models, mi },
         { "Max tokens", TOKENS, s_n_tokens, ti },
         { "Effort", EFFORTS, 4, ei },
         { "Web search", ONOFF, 2, g_cfg.web_search ? 0 : 1 },
         { "Theme", THEMES, 2, g_cfg.dark_theme ? 1 : 0 },
         { "Save logs", ONOFF, 2, g_cfg.save_logs ? 0 : 1 },
+        { "Music", TRACKS, s_n_tracks, mu },
+        { "Music volume", VOLUMES, 3, g_cfg.music_volume - 1 },
     };
-    ui_show_settings(rows, 6);
+    ui_show_settings(rows, 8);
+}
+
+static const char HELP[];
+
+static void start_session(void)
+{
+    static bool helped;
+    clear_session();
+    ui_leave_title();
+    ui_add_message('i', "New session. It is only kept if you press Save.", NULL, 0, 0);
+    if (!helped) ui_add_message('i', HELP, NULL, 0, 0);
+    helped = true;
+    main_log("info", "--- new session ---");
 }
 
 static void save_settings(void)
@@ -530,13 +1031,19 @@ static void save_settings(void)
     g_cfg.web_search = ui_setting_value(3) == 0;
     g_cfg.dark_theme = ui_setting_value(4) == 1;
     g_cfg.save_logs = ui_setting_value(5) == 0;
+    int mu = ui_setting_value(6);
+    if (mu >= 0 && mu < s_n_tracks) snprintf(g_cfg.music, sizeof(g_cfg.music), "%s", mu == 0 ? "off" : TRACKS[mu]);
+    g_cfg.music_volume = ui_setting_value(7) + 1;
     char err[120] = "";
     bool ok = config_save_settings(err, sizeof(err));
     claude_reconfigure();
     apply_palette();
     ui_init(g_cfg.model);
     ui_force_redraw();
+    if (!music_set(g_cfg.music, g_cfg.music_volume))
+        ui_show_info("Music", "That music file is not on the SD card (_nds/claude/music).");
     if (ok) ui_add_message('i', "Settings saved.", NULL, 0, 0);
+    else if (ui_title_shown()) ui_show_info("Settings", "They apply now, but config.ini could not be changed.");
     else {
         char m[200];
         snprintf(m, sizeof(m), "Settings apply now, but could not be saved: %s", err);
@@ -545,9 +1052,9 @@ static void save_settings(void)
     main_log("info", ok ? "settings saved" : "settings save failed");
 }
 
-static const char *HELP =
-    "Type on the bottom screen, tap Draw (Y) to sketch or Photo (X) for the camera. START or Send sends. "
-    "Up/Down and L/R scroll. B deletes, or stops Claude. SELECT: menu (new chat, saved chats, settings, usage).";
+static const char HELP[] =
+    "Tap keys, swipe over a word, or use the D-pad and A (up from the top row: into the text). Tap the text to move the cursor. "
+    "START sends, B deletes or stops Claude, L/R scroll, Y draws, X camera, Photo: camera or SD card, Mic: speak. SELECT: menu.";
 
 int main(int argc, char **argv)
 {
@@ -574,13 +1081,13 @@ int main(int argc, char **argv)
         ui_init(g_cfg.model);
         applog_line("info", "--- " APP_NAME " " APP_VERSION " started ---");
         claude_init();
+        if (!music_set(g_cfg.music, g_cfg.music_volume)) applog_line("info", "music file not found");
         // Wi-Fi must be running before TLS setup: mbedTLS gets its entropy
         // from Wifi_Random(), which reads DSWiFi's shared state.
         Wifi_InitDefault(INIT_ONLY | WIFI_ATTEMPT_DSI_MODE);
         start_wifi();
         wifi_started = true;
     }
-    ui_add_message('i', APP_NAME " " APP_VERSION " - unofficial Claude client", NULL, 0, 0);
 
     keysSetRepeat(20, 4);
     cothread_setup_time_slicing(1, 60 * 10);   // ARM9 timer 1 (2 = system counter, 3 = DSWiFi)
@@ -590,8 +1097,10 @@ int main(int argc, char **argv)
     bool was_online = false;
     unsigned long offline_since = 0, last_reconnect = 0;
     bool lid_dark = false;
+    s_main_thread = cothread_get_current();
     while (1) {
         cothread_yield_irq(IRQ_VBLANK);
+        s_main_beat = s_vblanks;
         // show frames rendered last time, right at the start of vblank
         flip_if_pending(&s_scr_top);
         flip_if_pending(&s_scr_bot);
@@ -615,9 +1124,27 @@ int main(int argc, char **argv)
             in.tx = tp.px;
             in.ty = tp.py;
         }
+        if (!s_worker_running) ui_set_session(claude_has_messages(), claude_chat_saved());
         ui_action_t act = lid ? UI_ACT_NONE : ui_input(&in);
+        if (lid && (s_voice == V_FADE || s_voice == V_RECORD)) voice_cancel();
+        music_hold(lid || s_voice != V_OFF);
+        music_tick();
+        voice_tick();
 
+        if (act == UI_ACT_SAVE_LEAVE) act = !s_worker_running && save_session() ? ui_leave_action() : UI_ACT_NONE;
         switch (act) {
+            case UI_ACT_SAVE_CHAT:
+                if (!s_worker_running) save_session();
+                break;
+            case UI_ACT_DELETE_CHAT:
+                if (!s_worker_running) delete_chat(ui_selected_chat());
+                break;
+            case UI_ACT_TITLE:
+                clear_session();
+                ui_show_title();
+                break;
+            case UI_ACT_SAVE_LEAVE:
+                break;
             case UI_ACT_SEND:
                 if (!s_worker_running) send_message();
                 break;
@@ -628,13 +1155,25 @@ int main(int argc, char **argv)
                 if (s_worker_running) { s_cancel = true; ui_set_status("Stopping..."); main_log("info", "stop pressed"); }
                 break;
             case UI_ACT_NEWCHAT:
-                claude_reset();
-                ui_clear_transcript();
-                ui_add_message('i', "New conversation.", NULL, 0, 0);
-                main_log("info", "--- new chat ---");
+                start_session();
                 break;
             case UI_ACT_CAMERA:
                 if (!s_worker_running) camera_run();
+                break;
+            case UI_ACT_OPEN_PHOTOS:
+                if (!s_worker_running) open_photos();
+                break;
+            case UI_ACT_PICK_PHOTO:
+                if (!s_worker_running) pick_photo(ui_selected_photo());
+                break;
+            case UI_ACT_MIC:
+                if (!s_worker_running && s_voice == V_OFF) voice_start();
+                break;
+            case UI_ACT_MIC_DONE:
+                voice_send();
+                break;
+            case UI_ACT_MIC_CANCEL:
+                voice_cancel();
                 break;
             case UI_ACT_OPEN_CHATS:
                 if (!s_worker_running) open_chats();
@@ -664,8 +1203,23 @@ int main(int argc, char **argv)
         }
 
         if (wifi_started) {
-            int a = Wifi_AssocStatus();
             unsigned long now = plat_millis();
+            if (s_wifi_restart) {
+                // The worker waits until the flag is off and s_online is on, in this order here.
+                bool now_on = was_online && last_assoc == ASSOCSTATUS_ASSOCIATED;
+                if (now_on) s_online = false;
+                s_wifi_restart = false;
+                if (now_on) {       // otherwise it is reconnecting already
+                    main_log("info", "no answer from the network, reconnecting");
+                    // Only this: wifi_status() then says so, and the code for a lost connection
+                    // below reconnects after 3 seconds. At once, DSWiFi would find the old
+                    // connection still standing and take it for the new one.
+                    Wifi_DisconnectAP();
+                    last_reconnect = 0;
+                }
+            }
+            int a = wifi_status();
+            s_online = a == ASSOCSTATUS_ASSOCIATED;
             if (a != last_assoc) {
                 last_assoc = a;
                 if (a == ASSOCSTATUS_ASSOCIATED) {
@@ -687,9 +1241,8 @@ int main(int argc, char **argv)
                         main_log("info", w);
                         if (!was_online) {
                             ui_set_mode(UIM_READY, NULL);
-                            ui_add_message('i', "Connected. Say hi!", NULL, 0, 0);
-                            ui_add_message('i', HELP, NULL, 0, 0);
-                        } else if (offline_since) {
+                            if (!ui_title_shown()) ui_add_message('i', "Connected. Say hi!", NULL, 0, 0);
+                        } else if (offline_since && !s_worker_running) {
                             ui_add_message('i', "Wi-Fi is back.", NULL, 0, 0);
                         }
                         was_online = true;
@@ -713,7 +1266,8 @@ int main(int argc, char **argv)
                 }
             }
             // Wi-Fi dropped after we were online (router, sleep): reconnect by itself.
-            if (was_online && offline_since && !s_worker_running &&
+            // Also during a reply: a request may be waiting for exactly this.
+            if (was_online && offline_since &&
                 (a == ASSOCSTATUS_DISCONNECTED || a == ASSOCSTATUS_CANNOTCONNECT) &&
                 now - offline_since > 3000 && (last_reconnect == 0 || now - last_reconnect > 15000)) {
                 last_reconnect = now ? now : 1;
@@ -726,6 +1280,7 @@ int main(int argc, char **argv)
         if (s_worker_running && s_worker_done) {
             s_worker_running = false;
             main_log_flush();
+            if (s_voice == V_SEND) voice_finish();
             ui_set_busy(false);
             if (!s_worker_ok && g_claude_net_failure) ui_set_quick_replies(NULL, 0, true);
             enableSleep();
@@ -735,12 +1290,15 @@ int main(int argc, char **argv)
             }
         }
 
+        watch_worker();
+        if (!s_worker_running) photos_tick();
         unsigned long now = plat_millis();
         if (ui_render_top(&s_top, now)) present(&s_scr_top, s_top_px);
         if (ui_render_bottom(&s_bot, now)) present(&s_scr_bot, s_bot_px);
     }
 out:
     applog_line("info", "exit");
+    music_set("off", 1);
     Wifi_DisconnectAP();
     Wifi_DisableWifi();
     return 0;

@@ -31,7 +31,13 @@ bool claude_send(const char *user_text, const claude_image *images, int n_images
 // True if the last failed claude_send() failed on the network (worth retrying).
 extern bool g_claude_net_failure;
 
-// Saved chats in /_nds/claude/chats/. Fills up to max entries, newest first.
+// Saved sessions in /_nds/claude/chats/. A session is only written after the user
+// saved it (claude_save_chat) or loaded it from there; then after every reply.
+bool claude_save_chat(void);               // false: the file could not be written
+bool claude_chat_saved(void);
+bool claude_has_messages(void);
+bool claude_delete_chat(const char *file);
+// Fills up to max entries, newest first.
 typedef struct { char file[64]; char title[48]; char when[20]; } claude_chat_info;
 int  claude_list_chats(claude_chat_info *out, int max);
 bool claude_load_chat(const char *file);   // replaces the current conversation

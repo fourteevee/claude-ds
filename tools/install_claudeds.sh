@@ -20,5 +20,7 @@ mkdir -p "$R/title/00030004/4b434c45/content" "$R/_nds/claude"
 put "$PKG/title/00030004/4b434c45/content/00000000.app" "$R/title/00030004/4b434c45/content/00000000.app"
 put "$PKG/title/00030004/4b434c45/content/title.tmd"    "$R/title/00030004/4b434c45/content/title.tmd"
 put "$PKG/ClaudeDS.dsi" "$R/ClaudeDS.dsi"
+mkdir -p "$R/_nds/claude/music"
+for m in "$PKG"/_nds/claude/music/*.cda; do put "$m" "$R/_nds/claude/music/$(basename "$m")"; done
 put "$PKG/_nds/claude/config.ini.example" "$R/_nds/claude/config.ini.example"
 [ -f "$R/_nds/claude/config.ini" ] && echo "kept existing config.ini" || echo "Next: copy config.ini.example to config.ini and add your API key."

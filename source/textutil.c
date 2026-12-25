@@ -86,6 +86,21 @@ char *text_to_ascii(const char *s)
     return out;
 }
 
+void text_one_line(const char *s, char *out, size_t n)
+{
+    char *a = text_to_ascii(s);
+    size_t o = 0;
+    const char *p = a ? a : "";
+    for (; *p && o + 1 < n; p++) {
+        char c = *p > 32 && *p < 127 ? *p : ' ';
+        if (c != ' ' || (o && out[o - 1] != ' ')) out[o++] = c;
+    }
+    if (*p && n > 4) { o = n - 4; memcpy(out + o, "...", 3); o += 3; }
+    while (o && out[o - 1] == ' ') o--;
+    if (n) out[o] = '\0';
+    free(a);
+}
+
 void text_wrap(const char *text, int width, void (*emit)(const char *line, void *ctx), void *ctx)
 {
     char line[256];
